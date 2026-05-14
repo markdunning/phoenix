@@ -1,0 +1,41 @@
+Package: phoenix
+Title: Probe Hit Orchestration for ENhanced Illumina eXploration
+Version: 0.99.0
+Authors@R:
+    person("Mark", "Dunning", email = "mark.dunning@gmail.com",
+           role = c("aut", "cre"))
+Description: Re-maps Illumina microarray probe sequences to the current
+    reference genome and annotates probes with up-to-date gene symbols.
+    Probe sequences are retrieved from GEO via GEOquery, aligned to a
+    BSgenome using Biostrings, and the resulting annotations (including
+    alignment coordinates, number of genomic hits, and mismatch counts)
+    are merged back into the featureData of the GEO ExpressionSet.
+License: Artistic-2.0
+Encoding: UTF-8
+biocViews: Microarray, Annotation, GeneExpression, Sequencing
+Depends:
+    R (>= 4.3.0),
+    Biobase
+Imports:
+    GEOquery,
+    Biostrings,
+    BSgenome,
+    GenomicRanges,
+    GenomicFeatures,
+    AnnotationDbi,
+    BiocParallel,
+    BiocFileCache,
+    IRanges,
+    S4Vectors,
+    methods
+Suggests:
+    BSgenome.Hsapiens.UCSC.hg38,
+    TxDb.Hsapiens.UCSC.hg38.knownGene,
+    org.Hs.eg.db,
+    testthat (>= 3.0.0),
+    knitr,
+    rmarkdown,
+    BiocStyle
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+RoxygenNote: 7.3.2

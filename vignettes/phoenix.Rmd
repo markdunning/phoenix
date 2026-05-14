@@ -1,0 +1,203 @@
+---
+title: "Re-mapping Illumina probes with phoenix"
+author: "Mark Dunning"
+date: "`r Sys.Date()`"
+output:
+  BiocStyle::html_document:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{Re-mapping Illumina probes with phoenix}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment  = "#>",
+  eval     = FALSE
+)
+```
+
+# Introduction
+
+Illumina BeadChip microarrays have been widely used in gene expression
+studies deposited in NCBI Gene Expression Omnibus (GEO). The probe
+sequences printed on these arrays were designed against older genome
+builds, and the annotation packages distributed with Bioconductor (e.g.
+`illuminaHumanv4.db`) reflect those historical alignments.
+
+**phoenix** (**P**robe **H**it **O**rchestration for **EN**hanced
+**I**llumina e**X**ploration) re-maps Illumina BeadChip probe sequences
+from GEO directly to the current reference genome and reports:
+
+- Genomic coordinates of each alignment
+- Number of distinct genomic locations each probe maps to (`n_hits`)
+- Number of mismatches for each alignment (`n_mismatches`)
+- Current gene symbol, Entrez ID, and Ensembl ID
+
+Results are merged back into the `featureData` slot of the
+`ExpressionSet`, so they integrate with standard Bioconductor workflows.
+
+# Installation
+
+```{r install, eval=FALSE}
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+BiocManager::install("phoenix")
+
+# Required data packages
+BiocManager::install(c(
+  "BSgenome.Hsapiens.UCSC.hg38",
+  "TxDb.Hsapiens.UCSC.hg38.knownGene",
+  "org.Hs.eg.db"
+))
+```
+
+# Quick start
+
+```{r quickstart}
+library(phoenix)
+library(GEOquery)
+library(BSgenome.Hsapiens.UCSC.hg38)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(org.Hs.eg.db)
+library(BiocParallel)
+
+# Download GSE25315 (Illumina HumanHT-12 V4.0, GPL10558)
+gse_list <- getGEO("GSE25315")
+
+# Re-map probes using all available cores; result is cached for GPL10558
+gse_list <- remapProbes(
+  gse_list,
+  genome  = BSgenome.Hsapiens.UCSC.hg38,
+  txdb    = TxDb.Hsapiens.UCSC.hg38.knownGene,
+  orgdb   = org.Hs.eg.db,
+  BPPARAM = MulticoreParam(),
+  verbose = TRUE
+)
+
+eset <- gse_list[[1]]
+```
+
+# Inspecting the results
+
+The `featureData` now contains phoenix columns alongside the original GEO
+annotations:
+
+```{r inspect}
+library(Biobase)
+
+fd <- fData(eset)
+phoenix_cols <- grep("^phoenix_", names(fd), value = TRUE)
+head(fd[, phoenix_cols])
+```
+
+Key columns:
+
+| Column | Description |
+|---|---|
+| `phoenix_gene_symbol` | Current HGNC gene symbol |
+| `phoenix_entrez_id` | NCBI Entrez gene ID |
+| `phoenix_ensembl_id` | Ensembl gene ID |
+| `phoenix_chr` | Chromosome of best alignment |
+| `phoenix_start` / `phoenix_end` | Genomic coordinates |
+| `phoenix_strand` | Alignment strand |
+| `phoenix_n_hits` | Number of genomic locations the probe maps to |
+| `phoenix_n_mismatches` | Mismatches for the reported alignment |
+| `phoenix_probe_status` | `"exonic"`, `"intronic"`, `"intergenic"`, or `"no_match"` |
+| `phoenix_is_perfect_match` | `TRUE` when `n_mismatches == 0` |
+
+# Parallelism
+
+By default `remapProbes()` uses `BiocParallel::bpparam()`, which picks up
+whatever parallel back-end is registered in your session. To control it
+explicitly:
+
+```{r parallel}
+# Use 4 cores (Unix/macOS)
+gse_list <- remapProbes(gse_list, BPPARAM = MulticoreParam(workers = 4))
+
+# Windows-compatible
+gse_list <- remapProbes(gse_list, BPPARAM = SnowParam(workers = 4))
+
+# Disable parallelism
+gse_list <- remapProbes(gse_list, BPPARAM = SerialParam())
+```
+
+# Caching
+
+Probe alignment is the slow step and is identical for every dataset that
+shares the same platform. phoenix caches the annotation data frame on disk
+(keyed by GPL accession, genome, and `max.mismatch`) using `BiocFileCache`.
+
+A second dataset on GPL10558 will load instantly from cache:
+
+```{r cache}
+gse2 <- getGEO("GSE99999")   # another GPL10558 dataset
+gse2 <- remapProbes(gse2)    # reads from cache — no re-alignment
+
+# Force re-mapping (e.g. after updating the genome package)
+gse2 <- remapProbes(gse2, cache = FALSE)
+
+# Clear all cached results
+clearPhoenixCache()
+```
+
+# Filtering probes
+
+Retain only uniquely mapping probes with no mismatches:
+
+```{r filter}
+fd_clean <- fd[!is.na(fd$phoenix_n_hits) &
+               fd$phoenix_n_hits == 1 &
+               fd$phoenix_n_mismatches == 0, ]
+nrow(fd_clean)
+```
+
+# Step-by-step usage
+
+`remapProbes()` is a convenience wrapper. You can call each step
+individually for more control:
+
+```{r stepwise}
+library(GEOquery)
+
+# 1. Download the platform
+gpl <- getGEO("GPL10558")
+
+# 2. Extract probe sequences
+probes <- getProbeSequences(gpl)
+probes
+
+# 3. Map to genome (search only standard chromosomes)
+hits <- mapProbes(
+  probes,
+  genome       = BSgenome.Hsapiens.UCSC.hg38,
+  max.mismatch = 2,
+  verbose      = TRUE
+)
+hits
+
+# 4. Annotate hits with gene information
+annotations <- annotateHits(
+  hits,
+  txdb  = TxDb.Hsapiens.UCSC.hg38.knownGene,
+  orgdb = org.Hs.eg.db
+)
+head(annotations)
+
+# 5. Merge into ExpressionSet
+gse_list <- getGEO("GSE25315")
+
+# 5. Merge into ExpressionSet
+eset <- updateFeatureData(gse_list[[1]], annotations)
+```
+
+# Session info
+
+```{r sessioninfo}
+sessionInfo()
+```
