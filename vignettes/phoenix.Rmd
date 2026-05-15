@@ -61,23 +61,13 @@ BiocManager::install(c(
 ```{r quickstart}
 library(phoenix)
 library(GEOquery)
-library(BSgenome.Hsapiens.UCSC.hg38)
-library(TxDb.Hsapiens.UCSC.hg38.knownGene)
-library(org.Hs.eg.db)
 library(BiocParallel)
 
 # Download GSE25315 (Illumina HumanHT-12 V4.0, GPL10558)
 gse_list <- getGEO("GSE25315")
 
-# Re-map probes using all available cores; result is cached for GPL10558
-gse_list <- remapProbes(
-  gse_list,
-  genome  = BSgenome.Hsapiens.UCSC.hg38,
-  txdb    = TxDb.Hsapiens.UCSC.hg38.knownGene,
-  orgdb   = org.Hs.eg.db,
-  BPPARAM = MulticoreParam(),
-  verbose = TRUE
-)
+# Re-map probes — GPL10558 is detected as human so hg38 is selected automatically
+gse_list <- remapProbes(gse_list, BPPARAM = MulticoreParam(), verbose = TRUE)
 
 eset <- gse_list[[1]]
 ```
@@ -109,6 +99,9 @@ Key columns:
 | `phoenix_n_mismatches` | Mismatches for the reported alignment |
 | `phoenix_probe_status` | `"exonic"`, `"intronic"`, `"intergenic"`, or `"no_match"` |
 | `phoenix_is_perfect_match` | `TRUE` when `n_mismatches == 0` |
+| `phoenix_gene_changed` | `TRUE` when the gene symbol differs from the original GEO annotation |
+| `phoenix_median_rank` | Median percentile rank (0–1) across all reference datasets; `NA` if probe absent from panel |
+| `phoenix_rank_flag` | `"low"` (consistently bottom-quantile), `"high"` (consistently top-quantile), or `"normal"`; `NA` if absent from panel |
 
 # Parallelism
 
@@ -136,7 +129,7 @@ shares the same platform. phoenix caches the annotation data frame on disk
 A second dataset on GPL10558 will load instantly from cache:
 
 ```{r cache}
-gse2 <- getGEO("GSE99999")   # another GPL10558 dataset
+gse2 <- getGEO("GSE56045")   # another GPL10558 dataset
 gse2 <- remapProbes(gse2)    # reads from cache — no re-alignment
 
 # Force re-mapping (e.g. after updating the genome package)
@@ -146,16 +139,565 @@ gse2 <- remapProbes(gse2, cache = FALSE)
 clearPhoenixCache()
 ```
 
+# Working with non-GEOquery datasets
+
+`remapProbes()` works with any `ExpressionSet` whose row names are Illumina
+probe IDs — it does not require the data to come from `GEOquery`. If the
+`annotation()` slot is empty, phoenix will attempt to detect the platform
+automatically:
+
+```{r detect_auto}
+# eset loaded from somewhere other than GEOquery
+eset <- remapProbes(eset, verbose = TRUE)
+```
+
+Detection works by comparing the probe IDs against the known probe lists for
+each platform in the built-in organism table, checking the closest size match
+first. A platform is accepted as soon as more than 50% of the eset's probe IDs
+are found in its probe list, so in the common case only one GPL download is
+needed.
+
+You can also run detection manually to verify the result before remapping:
+
+```{r detect_manual}
+gpl <- detectPlatform(featureNames(eset), verbose = TRUE)
+gpl
+
+# Then set the annotation slot and remap as usual
+Biobase::annotation(eset) <- gpl
+eset <- remapProbes(eset, verbose = TRUE)
+```
+
+If detection fails — for example because the probes have been heavily filtered
+or the platform is not in the built-in table — set the annotation slot
+explicitly:
+
+```{r detect_set}
+Biobase::annotation(eset) <- "GPL10558"
+eset <- remapProbes(eset, verbose = TRUE)
+```
+
 # Filtering probes
 
 Retain only uniquely mapping probes with no mismatches:
 
 ```{r filter}
-fd_clean <- fd[!is.na(fd$phoenix_n_hits) &
-               fd$phoenix_n_hits == 1 &
-               fd$phoenix_n_mismatches == 0, ]
+fd_clean <- fd[fd$phoenix_n_hits == 1 &
+               fd$phoenix_is_perfect_match &
+               fd$phoenix_probe_status %in% c("exonic", "intronic"), ]
 nrow(fd_clean)
 ```
+
+# Identifying changed gene assignments
+
+When probe sequences are remapped to the current genome, some probes will be
+assigned to a different gene — or lose their gene assignment entirely — compared
+with the original GEO annotation. `phoenix_gene_changed` flags these probes.
+
+By default `remapProbes()` looks for a column containing `"symbol"` in the
+existing `featureData` to use as the reference. For GPL10558 this is the
+`Symbol` column supplied by GEO. You can name it explicitly:
+
+```{r gene_changed}
+gse_list <- remapProbes(gse_list, original.gene.col = "Symbol")
+
+fd <- fData(gse_list[[1]])
+
+# How many probes changed?
+table(fd$phoenix_gene_changed)
+
+# Inspect the reassigned probes
+changed <- fd[!is.na(fd$phoenix_gene_changed) & fd$phoenix_gene_changed,
+              c("Symbol", "phoenix_gene_symbol", "phoenix_probe_status",
+                "phoenix_n_hits")]
+head(changed)
+```
+
+Probes with `phoenix_gene_changed = TRUE` fall into a few categories:
+
+- **Reassigned**: old and new symbols are both non-`NA` but differ (e.g. gene
+  was renamed, or the probe now aligns better elsewhere).
+- **Lost**: had a gene symbol in GEO but now maps intergenic or has no match.
+- **Gained**: had no symbol in GEO but now overlaps a gene.
+
+To skip the comparison (e.g. when working with the step-by-step API and
+comparing manually), pass `original.gene.col = NA`.
+
+# Annotating intergenic probes with Ensembl
+
+After remapping against UCSC knownGene, a meaningful fraction of GPL10558
+probes are labelled `"intergenic"`:
+
+```{r probe_status_table}
+table(fData(eset)$phoenix_probe_status)
+```
+
+Many of these probes do have a target — it just is not in knownGene. UCSC
+knownGene focuses on protein-coding and well-curated transcripts, so
+pseudogenes, lncRNAs, and immunoglobulin/T-cell receptor segments are absent.
+Passing an `EnsDb` object to `remapProbes()` runs a second annotation pass on
+the intergenic probes and adds a `phoenix_ensembl_biotype` column:
+
+```{r ensdb_remap, eval=FALSE}
+library(AnnotationHub)
+ah    <- AnnotationHub()
+ensdb <- ah[["AH116291"]]   # EnsDb.Hsapiens — use query(ah, c("EnsDb", "Homo sapiens")) to find the latest
+
+eset <- remapProbes(gse_list, ensdb = ensdb, verbose = TRUE)[[1]]
+```
+
+Because the knownGene alignment step is cached, only the fast Ensembl overlap
+is re-run. After this call, `phoenix_gene_symbol` and `phoenix_ensembl_id` are
+filled in for intergenic probes that overlap an Ensembl gene, and the new
+`phoenix_ensembl_biotype` column reports the gene biotype:
+
+```{r ensdb_biotype}
+fd <- fData(eset)
+table(fd$phoenix_ensembl_biotype, useNA = "ifany")
+
+```
+
+Pseudogenes dominate the rescued probes, with lncRNAs the next largest
+category. For most differential expression analyses you would exclude
+pseudogenes, so the practical benefit of the EnsDb pass is to distinguish
+genuine gene-desert probes from probes that silently target a non-coding or
+duplicated locus:
+
+```{r ensdb_filter}
+# Exclude pseudogenes and TEC entries; keep lncRNAs if desired
+pseudogene_types <- grep("pseudogene|TEC", unique(fd$phoenix_ensembl_biotype),
+                         value = TRUE)
+
+keep <- with(fd,
+  phoenix_n_hits == 1 &
+  phoenix_is_perfect_match &
+  (phoenix_probe_status %in% c("exonic", "intronic") |
+   (!is.na(phoenix_ensembl_biotype) &
+    !phoenix_ensembl_biotype %in% pseudogene_types))
+)
+```
+
+# Why remapping matters: a worked example
+
+To make the case concrete, this section uses
+[GSE56045](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE56045),
+a large GPL10558 dataset with over 1000 samples. The large sample size means
+the expression distributions are stable and any difference between probe
+categories is not driven by a handful of outlier samples.
+
+```{r example_download}
+library(GEOquery)
+library(Biobase)
+library(ggplot2)
+library(limma)
+
+gse <- getGEO("GSE56045")
+eset <- remapProbes(gse, original.gene.col = "Symbol", verbose = TRUE)[[1]]
+
+fd <- fData(eset)
+```
+
+## Expression signal tracks probe quality
+
+If a probe has no match to the current genome it has no specific target, so
+its signal should be indistinguishable from background noise. Probes that
+match multiple locations simultaneously average over several genomic sources
+and are not measuring a single transcript reliably. Both predictions can be
+checked directly:
+
+```{r signal_by_status}
+avg_expr <- rowMeans(exprs(eset))
+
+plot_df <- data.frame(
+  mean_expr    = avg_expr,
+  probe_status = fd$phoenix_probe_status,
+  unique       = fd$phoenix_n_hits == 1
+)
+
+ggplot(plot_df, aes(x = probe_status, y = mean_expr, fill = probe_status)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3) +
+  scale_fill_manual(
+    values = c(exonic     = "#4DAF4A", intronic   = "#377EB8",
+               intergenic = "#FF7F00", no_match   = "#E41A1C")
+  ) +
+  labs(x = NULL, y = "Mean expression (log2)",
+       title = "Expression level by probe mapping status (GSE56045)") +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+ 
+`exonic` probes have the highest median signal; `no_match` probes cluster at
+the bottom alongside background. `intergenic` and `intronic` probes sit in
+between — they align to the genome but not to an annotated transcript.
+
+Within genic probes, uniquely mapping probes are more tightly distributed
+than multi-mappers, whose signal is inflated by contributions from multiple
+loci:
+
+```{r signal_by_uniqueness}
+plot_df2 <- plot_df[plot_df$probe_status %in% c("exonic", "intronic"), ]
+plot_df2$mapping <- ifelse(plot_df2$unique, "Unique (n_hits = 1)",
+                                            "Multi-mapping (n_hits > 1)")
+
+ggplot(plot_df2, aes(x = mapping, y = mean_expr, fill = mapping)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3) +
+  facet_wrap(~ probe_status) +
+  labs(x = NULL, y = "Mean expression (log2)") +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+## Stale gene assignments in differential expression results
+
+GSE56045 contains expression profiles from purified monocytes and T cells
+from MESA participants. The contrast between cell types is large and
+well-established, making it a stringent test: we would expect thousands of
+genuine DE genes, so any probe reporting the wrong gene due to a stale
+annotation has a real chance of appearing in the top results.
+
+```{r example_de}
+pd <- pData(eset)
+
+# Cell type is stored in source_name_ch1 (e.g. "Monocytes", "T cells")
+cell_type <- factor(pd$source_name_ch1)
+table(cell_type)
+
+# Parse contamination scores — high scores flag poorly purified samples
+bcell  <- as.numeric(sub("bcell: ",  "", pd$characteristics_ch1.4))
+tcell  <- as.numeric(sub("tcell: ",  "", pd$characteristics_ch1.5))
+mono   <- as.numeric(sub("mono: ",   "", pd$characteristics_ch1.6))
+
+# Keep uniquely mapping, perfect-match, genic probes
+keep_probes <- fd$phoenix_n_hits == 1 &
+               fd$phoenix_is_perfect_match &
+               fd$phoenix_probe_status %in% c("exonic", "intronic")
+
+eset_clean <- eset[keep_probes, ]
+
+# Include contamination scores as covariates to account for residual
+# cell-type admixture within each purified population
+design <- model.matrix(~ cell_type + bcell + tcell + mono)
+fit    <- eBayes(lmFit(eset_clean, design))
+tt     <- topTable(fit, coef = 2, n = Inf, sort.by = "P")
+```
+
+Cross-reference the top 50 hits with `phoenix_gene_changed`:
+
+```{r example_changed}
+top50 <- head(tt, 50)
+top50 <- merge(
+  top50,
+  fd[, c("Symbol", "phoenix_gene_symbol",
+          "phoenix_gene_changed", "phoenix_probe_status")],
+  by = "row.names", sort = FALSE
+)
+
+changed_hits <- top50[!is.na(top50$phoenix_gene_changed) &
+                        top50$phoenix_gene_changed, ]
+
+cat(nrow(changed_hits), "of the top 50 DE probes have a changed gene assignment\n\n")
+
+changed_hits[order(changed_hits$adj.P.Val),
+             c("Symbol", "phoenix_gene_symbol",
+               "phoenix_probe_status", "logFC", "adj.P.Val")]
+```
+
+Rows where `Symbol` and `phoenix_gene_symbol` differ would be reported under
+the wrong gene name using the original GEO annotation. Rows where
+`phoenix_gene_symbol` is `NA` indicate probes that no longer map to any
+annotated gene — their apparent differential expression was most likely noise
+or cross-hybridisation to an unintended target.
+
+Within-cell-type analyses (e.g. monocyte expression vs coronary artery
+calcium) can be run by subsetting to one cell type and adding the phenotype
+of interest to the design.
+
+# Systematic validation across all GPL10558 datasets
+
+The single-dataset results above could in principle reflect the biology of
+that particular study. A more convincing test is to repeat the analysis
+across *every* GPL10558 dataset in GEO and ask whether probe mapping quality
+consistently predicts expression rank, regardless of tissue, disease, or
+laboratory.
+
+Because phoenix caches alignments per platform, remapping runs only once for
+GPL10558; every subsequent dataset loads the cached annotation in seconds.
+
+## Finding all GPL10558 datasets
+
+`GEOmetadb` provides a local SQLite snapshot of GEO metadata that makes
+bulk queries straightforward:
+
+```{r geoquery_all, eval=FALSE}
+if (!requireNamespace("GEOmetadb", quietly = TRUE))
+  BiocManager::install("GEOmetadb")
+
+library(GEOmetadb)
+library(RSQLite)
+
+if (!file.exists("GEOmetadb.sqlite")) GEOmetadb::getSQLiteFile()
+con    <- dbConnect(SQLite(), "GEOmetadb.sqlite")
+gse_df <- dbGetQuery(con, "
+  SELECT g.gse, COUNT(gs.gsm) AS n_samples
+  FROM gse g
+  JOIN gse_gpl gg ON g.gse = gg.gse
+  JOIN gse_gsm gs ON g.gse = gs.gse
+  WHERE gg.gpl = 'GPL10558'
+  GROUP BY g.gse
+  ORDER BY n_samples DESC
+")
+dbDisconnect(con)
+
+cat("Found", nrow(gse_df), "datasets on GPL10558\n")
+```
+
+## Building a probes × datasets rank matrix
+
+We process one dataset at a time: download, compute each probe's mean
+expression across samples in that dataset, rank those means (0–1 percentile),
+then discard the raw expression data. The result is a compact matrix with one
+row per probe and one column per GSE — small enough to hold comfortably in
+memory regardless of how many samples each study contains.
+
+The ranking step does **not** need to re-map probes — that expensive work was
+done once above and is cached. Here we only download the expression matrix for
+each dataset.
+
+It is worth doing a pilot run on a small random sample of datasets before
+committing to the full bulk download, both to verify the code works and to
+estimate how long the full run will take:
+
+```{r pilot_run, eval=FALSE}
+library(dplyr)
+gse_pilot <- slice_sample(gse_df, n = 5)
+```
+
+Replace `gse_pilot` with `gse_df` below when you are ready to run on all
+datasets.
+
+```{r build_rank_matrix, eval=FALSE}
+# Probe IDs from the reference annotation (any remapped dataset will do)
+all_probes <- rownames(fData(eset))
+
+# Use gse_pilot for a test run, gse_df for the full analysis
+datasets <- gse_df   # swap to gse_pilot to test on 5 datasets
+
+# Pre-allocate the rank matrix: probes × datasets
+rank_mat <- matrix(
+  NA_real_,
+  nrow = length(all_probes),
+  ncol = nrow(datasets),
+  dimnames = list(all_probes, datasets$gse)
+)
+
+for (i in seq_len(nrow(datasets))) {
+  gse_id <- datasets$gse[i]
+
+  gse <- tryCatch(
+    GEOquery::getGEO(gse_id, GSEMatrix = TRUE),
+    error = function(e) NULL
+  )
+  if (is.null(gse)) next
+  if (is.list(gse)) gse <- gse[[1]]
+
+  mat <- Biobase::exprs(gse)
+
+  # Mean expression across samples, then within-dataset percentile rank
+  row_means <- rowMeans(mat, na.rm = TRUE)
+  pct_rank  <- rank(row_means, ties.method = "average") / length(row_means)
+
+  # Store only probes present in the reference set
+  shared <- intersect(names(pct_rank), all_probes)
+  rank_mat[shared, gse_id] <- pct_rank[shared]
+
+  # Free memory before the next iteration
+  rm(gse, mat, row_means, pct_rank)
+  gc(verbose = FALSE)
+}
+
+cat("Rank matrix:", nrow(rank_mat), "probes x", ncol(rank_mat), "datasets\n")
+```
+
+## Summarising to median rank per probe
+
+Compute the median percentile rank across datasets, plus how many datasets
+contributed to each probe's rank:
+
+```{r probe_summary, eval=FALSE}
+median_rank  <- apply(rank_mat, 1, median, na.rm = TRUE)
+n_datasets   <- rowSums(!is.na(rank_mat))
+
+# Join probe_status and n_hits from the cached annotation
+ann_cols <- fData(eset)[, c("phoenix_probe_status", "phoenix_n_hits")]
+names(ann_cols) <- c("probe_status", "n_hits")
+
+probe_summary <- data.frame(
+  probe_id     = rownames(rank_mat),
+  pct_rank     = median_rank,
+  n_datasets   = n_datasets,
+  probe_status = ann_cols$probe_status[match(rownames(rank_mat), rownames(ann_cols))],
+  n_hits       = ann_cols$n_hits[match(rownames(rank_mat), rownames(ann_cols))],
+  stringsAsFactors = FALSE
+)
+```
+
+## Median rank by probe status
+
+```{r plot_rank_status, eval=FALSE}
+
+ggplot(probe_summary,
+       aes(x = reorder(probe_status, pct_rank, FUN = median),
+           y = pct_rank,
+           fill = probe_status)) +
+  geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.2) +
+  scale_fill_manual(
+    values = c(exonic     = "#4DAF4A", intronic   = "#377EB8",
+               intergenic = "#FF7F00", no_match   = "#E41A1C")
+  ) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(x = NULL,
+       y = "Median percentile rank across datasets",
+       title = sprintf("Probe expression rank across %d GPL10558 datasets",
+                       length(unique(gsm_map$gse_id)))) +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+If the mapping-quality story holds systematically, `no_match` probes will
+cluster near the bottom (low percentile rank) across every dataset regardless
+of tissue or disease, while `exonic` probes span the full range but have a
+substantially higher median.
+
+## Rank vs number of hits
+
+Within genic probes, multi-mapping probes tend to rank artificially high
+because their signal is a mixture of contributions from multiple loci:
+
+```{r plot_rank_nhits, eval=FALSE}
+genic <- probe_summary[
+  probe_summary$probe_status %in% c("exonic", "intronic"), ]
+
+genic$n_hits_cat <- cut(
+  genic$n_hits,
+  breaks = c(0, 1, 2, 5, Inf),
+  labels = c("1 (unique)", "2", "3-5", ">5"),
+  right  = TRUE
+)
+
+ggplot(genic, aes(x = n_hits_cat, y = pct_rank, fill = n_hits_cat)) +
+  geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.2) +
+  facet_wrap(~ probe_status) +
+  labs(x = "Number of genomic hits",
+       y = "Median percentile rank across datasets") +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+Probes with `n_hits > 1` ranking consistently higher than unique probes
+confirms that their elevated signal is an artefact of multi-mapping rather
+than genuine high expression, making the case for excluding them from
+downstream analysis.
+
+## Tracing outlier datasets
+
+Because `rank_mat` has one column per GSE, it is straightforward to find
+which datasets drive an unusual rank for a specific probe:
+
+```{r outlier_trace, eval=FALSE}
+# Example: find "no_match" probes that rank unusually high (> 0.8)
+suspect_probes <- probe_summary[
+  probe_summary$probe_status == "no_match" &
+  !is.na(probe_summary$pct_rank) &
+  probe_summary$pct_rank > 0.8, "probe_id"]
+
+if (length(suspect_probes) > 0L) {
+  probe_id <- suspect_probes[1]
+
+  # Per-dataset ranks for this probe
+  probe_ranks <- rank_mat[probe_id, ]
+
+  # Datasets where it ranked in the top 5%
+  high_datasets <- names(probe_ranks)[!is.na(probe_ranks) & probe_ranks > 0.95]
+  cat(probe_id, "ranks > 0.95 in", length(high_datasets), "datasets:\n")
+  print(high_datasets)
+}
+```
+
+This lets you check whether the elevated signal is isolated to a single study
+(perhaps a processing artefact or a specific tissue with off-target
+cross-hybridisation) or is genuinely consistent across datasets.
+
+## Saving the rank table for reuse
+
+Once computed, save the key objects so they can be reloaded without repeating
+the bulk download. `probe_summary` is all that is needed by `addProbeRanks()`;
+`rank_mat` and `gsm_map` are larger but enable outlier investigation.
+
+```{r save_ranks, eval=FALSE}
+saveRDS(probe_summary, "GPL10558_probe_ranks.rds")
+saveRDS(rank_mat,      "GPL10558_rank_matrix.rds")   # optional; needed for outlier tracing
+```
+
+## Adding ranks to a new dataset with `addProbeRanks()`
+
+Load the saved rank table and attach it to any subsequent GPL10558
+`ExpressionSet`. `addProbeRanks()` adds two new `featureData` columns:
+`phoenix_median_rank` (0–1 scale) and `phoenix_rank_flag`
+(`"low"`, `"high"`, or `"normal"`).
+
+```{r add_ranks, eval=FALSE}
+probe_summary <- readRDS("GPL10558_probe_ranks.rds")
+
+# Download and remap a new dataset
+gse_new <- getGEO("GSE25315")
+eset     <- remapProbes(gse_new)[[1]]
+
+# Attach cross-dataset ranks; optionally record how many datasets
+# contributed to each probe's rank
+eset <- addProbeRanks(
+  eset,
+  ranks          = probe_summary,
+  rank.col       = "pct_rank",
+  n.datasets.col = "n_datasets",   # column name in probe_summary, if present
+  low.threshold  = 0.1,
+  high.threshold = 0.9
+)
+
+fd <- fData(eset)
+table(fd$phoenix_rank_flag, useNA = "ifany")
+```
+
+`"low"` flags probes that are consistently near the bottom of the
+expression distribution across all reference datasets — characteristic of
+probes with no specific genomic target. `"high"` flags probes that are
+consistently near the top regardless of biology, characteristic of probes
+mapping to highly transcribed repetitive elements.
+
+## Combined quality filtering
+
+With all four quality signals available, a recommended high-confidence
+probe filter combines them:
+
+```{r combined_filter, eval=FALSE}
+keep <- with(fData(eset),
+  phoenix_n_hits == 1 &
+  phoenix_is_perfect_match &
+  phoenix_probe_status %in% c("exonic", "intronic") &
+  (is.na(phoenix_rank_flag) | phoenix_rank_flag == "normal")
+)
+
+eset_hq <- eset[keep, ]
+cat(sum(keep), "high-quality probes retained out of", nrow(eset), "\n")
+```
+
+The four criteria and what they each remove:
+
+| Criterion | What it removes |
+|---|---|
+| `phoenix_n_hits == 1` | Multi-mapping probes whose signal is an average over multiple loci |
+| `phoenix_is_perfect_match` | Probes aligning with mismatches, which may reflect cross-hybridisation |
+| `phoenix_probe_status %in% c("exonic", "intronic")` | Probes with no current genomic target (`no_match`) or in gene deserts (`intergenic`) |
+| `phoenix_rank_flag == "normal"` | Probes consistently at expression extremes across many independent datasets |
 
 # Step-by-step usage
 
@@ -191,8 +733,6 @@ head(annotations)
 
 # 5. Merge into ExpressionSet
 gse_list <- getGEO("GSE25315")
-
-# 5. Merge into ExpressionSet
 eset <- updateFeatureData(gse_list[[1]], annotations)
 ```
 

@@ -13,12 +13,14 @@
 #' @param eset An \code{\link[Biobase]{ExpressionSet}}, or a list of
 #'   \code{ExpressionSet} objects, as returned by \code{GEOquery::getGEO()}.
 #'   The \code{annotation()} slot must contain a GPL accession.
-#' @param genome A \code{\link[BSgenome]{BSgenome}} object. Defaults to
-#'   \code{BSgenome.Hsapiens.UCSC.hg38} if installed.
-#' @param txdb A \code{TxDb} object. Defaults to
-#'   \code{TxDb.Hsapiens.UCSC.hg38.knownGene} if installed.
-#' @param orgdb An \code{OrgDb} object. Defaults to \code{org.Hs.eg.db} if
-#'   installed.
+#' @param genome A \code{\link[BSgenome]{BSgenome}} object. If \code{NULL}
+#'   (default), the appropriate genome is chosen automatically based on the
+#'   GPL accession: hg38 for human platforms, mm10 for mouse. Supply
+#'   explicitly to override.
+#' @param txdb A \code{TxDb} object. Auto-selected to match \code{genome} if
+#'   \code{NULL}.
+#' @param orgdb An \code{OrgDb} object. Auto-selected to match \code{genome}
+#'   if \code{NULL}.
 #' @param max.mismatch Integer. Maximum mismatches allowed per probe
 #'   alignment. Default \code{2}.
 #' @param destdir Character. Directory for GPL download cache.
@@ -73,29 +75,40 @@
 #'
 #' @importFrom GEOquery getGEO
 #' @importFrom Biobase annotation
-#' @importFrom BiocFileCache BiocFileCache bfcquery bfcadd bfcrpath
+#' @importFrom BiocFileCache BiocFileCache bfcquery bfcremove
 #' @importFrom BiocParallel bpparam
 #' @export
 remapProbes <- function(eset,
-                        genome       = NULL,
-                        txdb         = NULL,
-                        orgdb        = NULL,
-                        max.mismatch = 2L,
-                        destdir      = tempdir(),
-                        chroms       = NULL,
-                        BPPARAM      = BiocParallel::bpparam(),
-                        cache        = TRUE,
-                        cache.dir    = tools::R_user_dir("phoenix", "cache"),
-                        verbose      = FALSE) {
-  genome <- .resolveGenome(genome)
-  txdb   <- .resolveTxDb(txdb)
-  orgdb  <- .resolveOrgDb(orgdb)
-
+                        genome            = NULL,
+                        txdb              = NULL,
+                        orgdb             = NULL,
+                        ensdb             = NULL,
+                        max.mismatch      = 2L,
+                        destdir           = tempdir(),
+                        chroms            = NULL,
+                        BPPARAM           = BiocParallel::bpparam(),
+                        cache             = TRUE,
+                        cache.dir         = tools::R_user_dir("phoenix", "cache"),
+                        original.gene.col = NULL,
+                        fetch.repeats     = TRUE,
+                        verbose           = FALSE) {
   single <- inherits(eset, "ExpressionSet")
   gse    <- if (single) list(eset) else eset
 
   gpl_name <- Biobase::annotation(gse[[1L]])
-  if (nchar(gpl_name) == 0L) stop("'eset' has no GPL annotation slot.")
+  if (nchar(gpl_name) == 0L) {
+    if (verbose) message("No GPL annotation found; attempting platform detection ...")
+    gpl_name <- detectPlatform(Biobase::featureNames(gse[[1L]]),
+                               destdir = destdir,
+                               verbose = verbose)
+    for (i in seq_along(gse))
+      Biobase::annotation(gse[[i]]) <- gpl_name
+  }
+
+  organism <- .detectOrganism(gpl_name)
+  genome   <- .resolveGenome(genome, organism)
+  txdb     <- .resolveTxDb(txdb, organism)
+  orgdb    <- .resolveOrgDb(orgdb, organism)
 
   annotations <- .cachedAnnotations(
     gpl_name     = gpl_name,
@@ -111,8 +124,28 @@ remapProbes <- function(eset,
     verbose      = verbose
   )
 
+  if (!is.null(ensdb)) {
+    if (verbose) message("Annotating intergenic probes with EnsDb ...")
+    annotations <- .annotateIntergenicWithEnsDb(annotations, ensdb)
+  }
+
+  if (fetch.repeats) {
+    repeats     <- tryCatch(
+      fetchRepeatMasker(genome),
+      error = function(e) {
+        warning("Could not fetch RepeatMasker data: ", conditionMessage(e),
+                "\nContinuing without repeat annotation.")
+        NULL
+      }
+    )
+    if (!is.null(repeats))
+      annotations <- .addRepeatAnnotation(annotations, repeats)
+  }
+
   if (verbose) message("Updating featureData ...")
-  result <- lapply(gse, updateFeatureData, annotations = annotations)
+  result <- lapply(gse, updateFeatureData,
+                   annotations       = annotations,
+                   original.gene.col = original.gene.col)
 
   if (single) result[[1L]] else result
 }
@@ -126,45 +159,32 @@ remapProbes <- function(eset,
 #'   default used by \code{\link{remapProbes}}.
 #'
 #' @return Invisibly returns the number of records removed.
-#' @importFrom BiocFileCache BiocFileCache bfcquery bfcremove
 #' @export
 clearPhoenixCache <- function(cache.dir = tools::R_user_dir("phoenix", "cache")) {
-  bfc  <- BiocFileCache::BiocFileCache(cache.dir, ask = FALSE)
-  recs <- BiocFileCache::bfcquery(bfc, "phoenix_annotation_")
-  if (nrow(recs) > 0L) {
-    BiocFileCache::bfcremove(bfc, recs$rid)
-    message("Removed ", nrow(recs), " cached annotation(s).")
+  files <- list.files(cache.dir, pattern = "^phoenix_annotation_.*\\.rds$",
+                      full.names = TRUE)
+  if (length(files) > 0L) {
+    file.remove(files)
+    message("Removed ", length(files), " cached annotation(s).")
   } else {
     message("Cache is already empty.")
   }
-  invisible(nrow(recs))
+  invisible(length(files))
 }
 
 # Internal: return annotations from cache or compute them
 .cachedAnnotations <- function(gpl_name, genome, txdb, orgdb,
                                 max.mismatch, destdir, chroms,
                                 BPPARAM, cache, cache.dir, verbose) {
-  cache_key <- paste0("phoenix_annotation_",
-                      gpl_name, "_",
-                      gsub("[^A-Za-z0-9]", ".", genome@pkgname),
-                      "_mm", max.mismatch)
+  cache_key  <- paste0("phoenix_annotation_",
+                       gpl_name, "_",
+                       gsub("[^A-Za-z0-9]", ".", genome@pkgname),
+                       "_mm", max.mismatch)
+  cache_file <- file.path(cache.dir, paste0(cache_key, ".rds"))
 
-  if (cache) {
-    bfc  <- BiocFileCache::BiocFileCache(cache.dir, ask = FALSE)
-    hits <- BiocFileCache::bfcquery(bfc, cache_key, field = "rname")
-
-    if (nrow(hits) > 0L) {
-      cached_path <- tryCatch(
-        BiocFileCache::bfcrpath(bfc, hits$rid[[1L]]),
-        error = function(e) NULL
-      )
-      if (!is.null(cached_path) && file.exists(cached_path)) {
-        if (verbose) message("Loading cached annotations for ", gpl_name, " ...")
-        return(readRDS(cached_path))
-      }
-      if (verbose) message("Stale cache entry removed for ", cache_key)
-      BiocFileCache::bfcremove(bfc, hits$rid)
-    }
+  if (cache && file.exists(cache_file)) {
+    if (verbose) message("Loading cached annotations for ", gpl_name, " ...")
+    return(readRDS(cache_file))
   }
 
   if (verbose) message("Downloading GPL platform: ", gpl_name)
@@ -184,38 +204,83 @@ clearPhoenixCache <- function(cache.dir = tools::R_user_dir("phoenix", "cache"))
   annotations <- annotateHits(gr, txdb, orgdb)
 
   if (cache) {
-    tmp <- tempfile(fileext = ".rds")
-    saveRDS(annotations, tmp)
-    BiocFileCache::bfcadd(bfc, cache_key, action = "move", fpath = tmp)
+    dir.create(cache.dir, recursive = TRUE, showWarnings = FALSE)
+    saveRDS(annotations, cache_file)
     if (verbose) message("Annotations cached (key: ", cache_key, ")")
   }
 
   annotations
 }
 
-.resolveGenome <- function(genome) {
+# GPL accession → organism lookup for common microarray platforms
+.GPL_ORGANISMS <- c(
+  # Human Illumina
+  GPL10558 = "human", GPL6947  = "human", GPL6884  = "human",
+  GPL6104  = "human", GPL2507  = "human", GPL4133  = "human",
+  GPL13376 = "human", GPL6883  = "human",
+  # Human Affymetrix
+  GPL570   = "human", GPL571   = "human", GPL96    = "human",
+  GPL97    = "human", GPL3921  = "human",
+  # Mouse Illumina
+  GPL6885  = "mouse", GPL6887  = "mouse",
+  # Mouse Affymetrix
+  GPL1261  = "mouse", GPL339   = "mouse", GPL81    = "mouse"
+)
+
+.ORGANISM_PACKAGES <- list(
+  human = list(
+    genome = "BSgenome.Hsapiens.UCSC.hg38",
+    txdb   = "TxDb.Hsapiens.UCSC.hg38.knownGene",
+    orgdb  = "org.Hs.eg.db"
+  ),
+  mouse = list(
+    genome = "BSgenome.Mmusculus.UCSC.mm10",
+    txdb   = "TxDb.Mmusculus.UCSC.mm10.knownGene",
+    orgdb  = "org.Mm.eg.db"
+  )
+)
+
+.detectOrganism <- function(gpl_name) {
+  org <- .GPL_ORGANISMS[gpl_name]
+  if (!is.na(org)) {
+    message("Detected ", org, " platform (", gpl_name, ").")
+    return(org)
+  }
+  message("Platform ", gpl_name, " not in built-in organism table; ",
+          "defaulting to human. Supply genome/txdb/orgdb explicitly to override.")
+  "human"
+}
+
+.resolveGenome <- function(genome, organism = "human") {
   if (!is.null(genome)) return(genome)
-  if (requireNamespace("BSgenome.Hsapiens.UCSC.hg38", quietly = TRUE)) {
-    return(BSgenome.Hsapiens.UCSC.hg38::BSgenome.Hsapiens.UCSC.hg38)
+  pkg <- .ORGANISM_PACKAGES[[organism]]$genome
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    message("Using ", pkg, ".")
+    return(get(pkg, envir = asNamespace(pkg)))
   }
-  stop("'genome' is NULL and BSgenome.Hsapiens.UCSC.hg38 is not installed. ",
-       "Please install it or supply a BSgenome object.")
+  stop("'genome' is NULL and ", pkg, " is not installed. ",
+       "Install it with BiocManager::install(\"", pkg, "\") ",
+       "or supply a BSgenome object directly.")
 }
 
-.resolveTxDb <- function(txdb) {
+.resolveTxDb <- function(txdb, organism = "human") {
   if (!is.null(txdb)) return(txdb)
-  if (requireNamespace("TxDb.Hsapiens.UCSC.hg38.knownGene", quietly = TRUE)) {
-    return(TxDb.Hsapiens.UCSC.hg38.knownGene::TxDb.Hsapiens.UCSC.hg38.knownGene)
+  pkg <- .ORGANISM_PACKAGES[[organism]]$txdb
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    return(get(pkg, envir = asNamespace(pkg)))
   }
-  stop("'txdb' is NULL and TxDb.Hsapiens.UCSC.hg38.knownGene is not installed. ",
-       "Please install it or supply a TxDb object.")
+  stop("'txdb' is NULL and ", pkg, " is not installed. ",
+       "Install it with BiocManager::install(\"", pkg, "\") ",
+       "or supply a TxDb object directly.")
 }
 
-.resolveOrgDb <- function(orgdb) {
+.resolveOrgDb <- function(orgdb, organism = "human") {
   if (!is.null(orgdb)) return(orgdb)
-  if (requireNamespace("org.Hs.eg.db", quietly = TRUE)) {
-    return(org.Hs.eg.db::org.Hs.eg.db)
+  pkg <- .ORGANISM_PACKAGES[[organism]]$orgdb
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    return(get(pkg, envir = asNamespace(pkg)))
   }
-  stop("'orgdb' is NULL and org.Hs.eg.db is not installed. ",
-       "Please install it or supply an OrgDb object.")
+  stop("'orgdb' is NULL and ", pkg, " is not installed. ",
+       "Install it with BiocManager::install(\"", pkg, "\") ",
+       "or supply an OrgDb object directly.")
 }

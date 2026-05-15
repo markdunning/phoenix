@@ -9,6 +9,10 @@
 #' @param txdb A \code{TxDb} object (e.g.
 #'   \code{TxDb.Hsapiens.UCSC.hg38.knownGene}).
 #' @param orgdb An \code{OrgDb} object (e.g. \code{org.Hs.eg.db}).
+#' @param repeats Optional \code{\link[GenomicRanges]{GRanges}} of repeat
+#'   regions (e.g. from \code{\link{fetchRepeatMasker}}). When supplied,
+#'   \code{is_repeat} and \code{repeat_class} columns are added to the
+#'   result.
 #'
 #' @return A \code{data.frame} with one row per probe (probes mapping to
 #'   multiple genes produce multiple rows). Columns:
@@ -29,6 +33,11 @@
 #'     \item{entrez_id}{Entrez gene ID (or \code{NA} if intergenic).}
 #'     \item{gene_symbol}{HGNC gene symbol (or \code{NA}).}
 #'     \item{ensembl_id}{Ensembl gene ID (or \code{NA}).}
+#'     \item{is_repeat}{Logical; \code{TRUE} if the alignment overlaps a
+#'       RepeatMasker element. Only present when \code{repeats} is supplied.}
+#'     \item{repeat_class}{RepeatMasker class of the overlapping element
+#'       (e.g. \code{"SINE"}, \code{"LINE"}, \code{"Simple_repeat"}).
+#'       Only present when \code{repeats} is supplied.}
 #'   }
 #'
 #' @examples
@@ -45,7 +54,7 @@
 #' @importFrom AnnotationDbi select keys
 #' @importFrom S4Vectors queryHits subjectHits
 #' @export
-annotateHits <- function(hits, txdb, orgdb) {
+annotateHits <- function(hits, txdb, orgdb, repeats = NULL) {
   gene_ranges <- GenomicFeatures::genes(txdb, single.strand.genes.only = FALSE)
   exon_ranges <- GenomicFeatures::exons(txdb)
 
@@ -111,5 +120,61 @@ annotateHits <- function(hits, txdb, orgdb) {
     hit_df$ensembl_id  <- NA_character_
   }
 
-  hit_df[order(hit_df$probe_id), ]
+  hit_df <- hit_df[order(hit_df$probe_id), ]
+
+  if (!is.null(repeats))
+    hit_df <- .addRepeatAnnotation(hit_df, repeats)
+
+  hit_df
+}
+
+# Adds ensembl_biotype to all probes via EnsDb coordinate overlap.
+# For intergenic probes that gain an Ensembl hit, gene_symbol and ensembl_id
+# are also filled in. Non-intergenic probes keep their knownGene annotation.
+.annotateIntergenicWithEnsDb <- function(annotations, ensdb) {
+  annotations$ensembl_biotype <- NA_character_
+
+  has_coords <- !is.na(annotations$chr)
+  if (!any(has_coords)) return(annotations)
+
+  GenomeInfoDb::seqlevelsStyle(ensdb) <- "UCSC"
+  ens_genes <- GenomicFeatures::genes(ensdb)
+
+  probe_gr <- GenomicRanges::GRanges(
+    seqnames = annotations$chr[has_coords],
+    ranges   = IRanges::IRanges(annotations$start[has_coords],
+                                annotations$end[has_coords]),
+    strand   = annotations$strand[has_coords]
+  )
+
+  ol <- GenomicRanges::findOverlaps(probe_gr, ens_genes, ignore.strand = FALSE)
+  if (length(ol) == 0L) return(annotations)
+
+  qi <- S4Vectors::queryHits(ol)
+  si <- S4Vectors::subjectHits(ol)
+
+  ens_df <- data.frame(
+    qi        = qi,
+    ens_id    = names(ens_genes)[si],
+    gene_name = GenomicRanges::mcols(ens_genes)$gene_name[si],
+    biotype   = GenomicRanges::mcols(ens_genes)$gene_biotype[si],
+    stringsAsFactors = FALSE
+  )
+  ens_df <- ens_df[order(ens_df$qi, ens_df$gene_name), ]
+  ens_df <- ens_df[!duplicated(ens_df$qi), ]
+
+  all_idx <- which(has_coords)
+  target  <- all_idx[ens_df$qi]
+
+  annotations$ensembl_biotype[target] <- ens_df$biotype
+
+  ig_mask <- annotations$probe_status[target] == "intergenic"
+  if (any(ig_mask)) {
+    ig_target <- target[ig_mask]
+    ig_rows   <- which(ig_mask)
+    annotations$gene_symbol[ig_target] <- ens_df$gene_name[ig_rows]
+    annotations$ensembl_id[ig_target]  <- ens_df$ens_id[ig_rows]
+  }
+
+  annotations
 }
